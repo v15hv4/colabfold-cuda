@@ -18,6 +18,7 @@
 namespace sparsegrid80 {
 namespace {
 
+#if !LF_SPARSE_GRID80_SHARED_BIAS
 #if SPARSEGRID80_DEV
 constexpr float INV_LOG2E = 0.6931471805599453f;
 constexpr float C_ENV = 0.45f;
@@ -196,6 +197,59 @@ __global__ void agg_bias_evolved_k(
 #endif
 }
 
+#else
+#if SPARSEGRID80_DEV
+// One thread per key block, rounded up to whole warps. At most 512 threads.
+template <bool MAXIMUM>
+__device__ __forceinline__ float bias_reduce(float x) {
+  __shared__ float partial[MAX_NK_BLK / 32];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    const float other = __shfl_down_sync(~0u, x, d);
+    x = MAXIMUM ? fmaxf(x, other) : x + other;
+  }
+  if (!lane) partial[warp] = x;
+  __syncthreads();
+  x = lane < (blockDim.x >> 5) ? partial[lane] : (MAXIMUM ? -1.e30f : 0.f);
+#pragma unroll
+  for (int d = MAX_NK_BLK / 64; d; d >>= 1) {
+    const float other = __shfl_down_sync(~0u, x, d);
+    x = MAXIMUM ? fmaxf(x, other) : x + other;
+  }
+  return __shfl_sync(~0u, x, 0);
+}
+#endif
+
+// Normalize independently for each query so that a large additive bias in one
+// query cannot dominate its tile. The original attention still uses each row's
+// Q/K and the unmodified bias on the selected keys.
+__global__ void shared_bias_mass_k(const half* __restrict__ bias, float* __restrict__ mass,
+                                  int n, int stride, int nkBlk) {
+#if SPARSEGRID80_DEV
+  const int row = blockIdx.y * n + blockIdx.x;
+  const int kb = threadIdx.x;
+  const int k0 = kb * BK;
+  float x[BK];
+  float mx = -1.e30f;
+#pragma unroll
+  for (int j = 0; j < BK; ++j) {
+    x[j] = k0 + j < n ? __half2float(bias[(size_t)row * stride + k0 + j]) : -1.e30f;
+    mx = fmaxf(mx, x[j]);
+  }
+  mx = bias_reduce<true>(mx);
+  float sum = 0.f;
+#pragma unroll
+  for (int j = 0; j < BK; ++j) sum += exp2f(x[j] - mx);
+  const float total = bias_reduce<false>(sum);
+  if (kb < nkBlk) mass[(size_t)row * nkBlk + kb] = sum / total;
+#else
+  (void)bias; (void)mass; (void)n; (void)stride; (void)nkBlk;
+#endif
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Kernel 3: Fused Evolved Score + Exact Top-K + Ascending Sort + PairBias Gather
 // One block (128 threads) per (g, h, qb).
@@ -208,7 +262,7 @@ __global__ void evolved_topk_gather_bias_k(
     const float* __restrict__ k_rad,     // [G, H, NK_BLK]
     const float* __restrict__ b_lse,     // [H, NQ_BLK, NK_BLK]
     const float* __restrict__ b_mean,    // [H, NQ_BLK, NK_BLK]
-    const float* __restrict__ b_pmass,   // [H, NQ_BLK, NK_BLK]
+    const float* __restrict__ b_pmass,   // [H, NQ_BLK, NK_BLK] or [H, N, NK_BLK] with SHARED_BIAS
     const half* __restrict__ bias_log2,  // [H, N, stride]
     int32_t* __restrict__ BlkIdx,        // [G, H, NQ_BLK, NK_KEEP]
     half* __restrict__ PairBias_sel,     // [G, H, N, K_KEEP]
@@ -222,10 +276,20 @@ __global__ void evolved_topk_gather_bias_k(
 
   __shared__ float s_scores[MAX_NK_BLK];
   __shared__ int s_sel[128];
-  __shared__ float s_q[32];
   __shared__ float s_val[4];
   __shared__ int s_idx[4];
 
+#if LF_SPARSE_GRID80_SHARED_BIAS
+  {
+    const int q0 = qb * QB, q1 = min(N, q0 + QB);
+    for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
+      float sum = 0.0f;
+      for (int q = q0; q < q1; ++q) sum += b_pmass[((size_t)h * N + q) * NK_BLK + kb];
+      s_scores[kb] = sum;
+    }
+  }
+#else
+  __shared__ float s_q[32];
   const float* q_ptr = Q_blk + (((size_t)g * HEADS + h) * NQ_BLK + qb) * 32;
   if (tid < 32) s_q[tid] = q_ptr[tid];
   const float qr = q_rad[((size_t)g * HEADS + h) * NQ_BLK + qb];
@@ -246,6 +310,7 @@ __global__ void evolved_topk_gather_bias_k(
                  + W_PM * b_pmass[b_off + kb]
                  + W_BM * (bm > 0.0f ? bm : 0.0f);
   }
+#endif
   __syncthreads();
 
   for (int r = 0; r < NK_KEEP; ++r) {
@@ -1500,7 +1565,7 @@ bool ready() {
 void launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, cudaStream_t stream) {
   const int B = (int)rows;
-  const int G = (B + RB - 1) / RB;
+  const int G = (int)groups(rows);
   const int nqBlk = (n + QB - 1) / QB;
   const int nkBlk = (n + BK - 1) / BK;
 
@@ -1515,16 +1580,23 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
   float* b_pm = reinterpret_cast<float*>(base + m.offBpm);
   int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
 
+#if LF_SPARSE_GRID80_SHARED_BIAS
+  shared_bias_mass_k<<<dim3((unsigned)n, HEADS), (nkBlk + 31) / 32 * 32, 0, stream>>>(
+      bias, b_pm, n, stride, nkBlk);
+#else
   pool_direct_qkvg_k<QB, false><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * HEADS)), 128, 0, stream>>>(
       qkvg, Q_blk, q_rad, B, n, G, nqBlk, 0);
   pool_direct_qkvg_k<BK, true><<<dim3((unsigned)((nkBlk + 3) / 4), (unsigned)(G * HEADS)), 128, 0, stream>>>(
       qkvg, K_blk, k_rad, B, n, G, nkBlk, 4);
   agg_bias_evolved_k<BK><<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, 0, stream>>>(
       bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+#endif
   evolved_topk_gather_bias_k<BK><<<dim3((unsigned)nqBlk, (unsigned)(G * HEADS)), 128, 0, stream>>>(
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, bias, BlkIdx, biasSelBuf,
       n, stride, nqBlk, nkBlk, scale);
 
+  // Bean clamps both gather indices to G - 1, so G = 1 broadcasts the same
+  // table to every outer row while retaining the original B rows of QKVg.
   const dim3 beanGrid((unsigned)((n + 31) / 32), (unsigned)(HEADS * B), 1u);
   bean_emitted::pf_tri_dqkvg_cbias_rb8_bk8<<<beanGrid, 64, SMEM_BYTES, stream>>>(
       reinterpret_cast<const unsigned short*>(qkvg),

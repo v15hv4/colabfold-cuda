@@ -3172,8 +3172,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // token pass
       size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str()))
-        perRow += sparsegrid80::bytesPerRow(n);
+      const bool sparseEligible = (sparsegrid80::SHARED_BIAS ? approxAllowed(2) : lfmath::allowApprox()) &&
+          !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str());
+      if (sparseEligible) perRow += sparsegrid80::bytesPerRow(n);
 #endif
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
@@ -3233,8 +3234,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       // (the sparse form chooses its keys for eight rows together: a chunk ends between two such groups, or the room at hand
       // would change the choice - KITE's finding)
-      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > (size_t)sparsegrid80::RB &&
-          sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str())) R -= R % sparsegrid80::RB;
+      if (sparseEligible && !sparsegrid80::SHARED_BIAS && R < (size_t)n && R > (size_t)sparsegrid80::RB) R -= R % sparsegrid80::RB;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
@@ -3393,19 +3393,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         GRID_Q8 = GridQ8{};
         if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-        else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
+        else if (sparseEligible && !q8 && !fl90::GATE_OUT.in
 #if LF_GATE_OUT_SM12
                  && !go12::GATE_OUT12.in
 #endif
-                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str()) &&
+                 && (sparsegrid80::SHARED_BIAS || r0 % sparsegrid80::RB == 0) &&
                  [&]() {
                    static LF_TLS int spState = -1;
                    if (spState < 0) {
                      if (capturingNow()) return false;
                      spState = sparsegrid80::ready() ? 1 : 0;
                      if (spState) {
-                       printf("sparsegrid80: evolved O(N^2 K) grid attention active under --approx "
+                       printf("sparsegrid80: %s O(N^2 K) grid attention active under --approx "
                               "(K=%d, min_n=%d, skip_blocks=%d, BK=%d, RB=%d)\n",
+                              sparsegrid80::SHARED_BIAS ? "shared bias" : "evolved",
                               sparsegrid80::K_KEEP, sparsegrid80::minTokens(ccOf()), LF_SPARSE_GRID80_SKIP_BLOCKS,
                               sparsegrid80::BK, sparsegrid80::RB);
                      }

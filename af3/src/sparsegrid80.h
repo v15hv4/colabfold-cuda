@@ -18,6 +18,8 @@
 //
 // Compile-time switches (pass via build.sh --define=NAME=VALUE):
 //   LF_SPARSE_GRID80             : 0 (default until scored: compiled out) or 1 (active under --approx)
+//   LF_SPARSE_GRID80_SHARED_BIAS : 1 with LF_SPARSE_GRID80 and --approx=2 selects by summed per-query
+//                                  bias softmax mass, sharing the keys across all outer rows
 //   LF_SPARSE_GRID80_K           : kept keys per query block, multiple of 8 (default 128)
 //   LF_SPARSE_GRID80_MIN_N       : minimum sequence length N to activate (default 600)
 //   LF_SPARSE_GRID80_MIN_A100    : the same on an A100 (default 1100)
@@ -30,6 +32,9 @@
 #endif
 #ifndef LF_SPARSE_GRID80_K
 #define LF_SPARSE_GRID80_K 128
+#endif
+#ifndef LF_SPARSE_GRID80_SHARED_BIAS
+#define LF_SPARSE_GRID80_SHARED_BIAS 0
 #endif
 #ifndef LF_SPARSE_GRID80_MIN_N
 #define LF_SPARSE_GRID80_MIN_N 600
@@ -63,6 +68,7 @@ constexpr int MAX_NK_BLK = 512;  // supports up to N = 4096 tokens
 constexpr int K_KEEP = LF_SPARSE_GRID80_K;
 constexpr int NK_KEEP = K_KEEP / BK;
 constexpr size_t SMEM_BYTES = 8192;
+constexpr bool SHARED_BIAS = LF_SPARSE_GRID80_SHARED_BIAS != 0;
 
 static_assert(K_KEEP >= BK && (K_KEEP % BK) == 0 && NK_KEEP <= 128,
               "LF_SPARSE_GRID80_K must be a multiple of 8 in [8, 1024]");
@@ -105,12 +111,19 @@ struct MetaLayout {
   size_t totalBytes;
 };
 
+inline size_t groups(size_t rows) { return SHARED_BIAS ? 1 : (rows + RB - 1) / RB; }
+
 inline MetaLayout layout(int n, size_t rows) {
-  const size_t G = (rows + RB - 1) / RB;
+  const size_t G = groups(rows);
   const size_t nqBlk = (size_t)(n + QB - 1) / QB;
   const size_t nkBlk = (size_t)(n + BK - 1) / BK;
   MetaLayout m{};
   size_t cur = 0;
+  if constexpr (SHARED_BIAS) {
+    m.offBidx = align16((size_t)HEADS * n * nkBlk * sizeof(float)); // offBpm = 0
+    m.totalBytes = align16(m.offBidx + HEADS * nqBlk * NK_KEEP * sizeof(int32_t));
+    return m;
+  }
   m.offQblk = cur;  cur = align16(cur + G * HEADS * nqBlk * D_HEAD * sizeof(float));
   m.offQrad = cur;  cur = align16(cur + G * HEADS * nqBlk * sizeof(float));
   m.offKblk = cur;  cur = align16(cur + G * HEADS * nkBlk * D_HEAD * sizeof(float));
@@ -125,11 +138,13 @@ inline MetaLayout layout(int n, size_t rows) {
 
 inline size_t metaBytes(int n, size_t rows) { return layout(n, rows).totalBytes; }
 
-// what the two buffers take for each row of a chunk (the room the caller plans with)
-inline size_t bytesPerRow(int n) { return ((metaBytes(n, 256) + 255) / 256) + (size_t)HEADS * n * K_KEEP * sizeof(half) / RB; }
 inline size_t biasSelElements(int n, size_t rows) {
-  const size_t G = (rows + RB - 1) / RB;
-  return G * HEADS * (size_t)n * (size_t)K_KEEP;
+  return groups(rows) * HEADS * (size_t)n * (size_t)K_KEEP;
+}
+
+// what the two buffers take for each row of a chunk (the room the caller plans with)
+inline size_t bytesPerRow(int n) {
+  return (metaBytes(n, 256) + biasSelElements(n, 256) * sizeof(half) + 255) / 256;
 }
 
 // True iff the compiled binary contains sm_80+ device code for the Bean kernel. Call outside capture.
