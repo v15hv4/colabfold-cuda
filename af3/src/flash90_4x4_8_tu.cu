@@ -1,6 +1,10 @@
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
 
+#ifndef LF_GATE8_PREFETCH90
+#define LF_GATE8_PREFETCH90 0
+#endif
+
 namespace fl90 {
 // The last fragment's codes of a row are kept in their registers until its product is done by folding their top bit into the
 // overflow mask. A code's sign is 0 in a real row; in a padding row (n % 4 != 0), whose packed keys nobody writes, it is whatever
@@ -475,6 +479,31 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int t = tStart; t < tiles; ++t) {
           issueKV(t);
         }
+#if LF_GATE8_PREFETCH90
+        // The producer has queued the last KV stage. Use the query map to
+        // warm the corresponding gates while the consumers finish the tile.
+        // No shared destination or barrier credit. writeOut4x4 still reads
+        // the original gate bytes and applies the same sigmoid.
+        if constexpr (GATED && APPROX) {
+          if ((heads == 10 || heads == 14) && !p.qHp) {
+            const int gate = (V8T == 2 ? Wd : 6 * Wd) + h * D;
+            auto warm = [&](int q, int row) {
+              if (q < n && row < p.rows)
+                asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile [%0, {%1, %2, %3}];\n"
+                             :: "l"(&p.mq8), "r"(gate), "r"(q), "r"(row) : "memory");
+            };
+            warm(q0, row0);
+            warm(q0 + BQ, row0);
+            if (isPair) {
+              warm(q0, row0 + 4);
+              warm(q0 + BQ, row0 + 4);
+            } else {
+              warm(q0 + 2 * BQ, row0);
+              if (!isTrip) warm(q0 + 3 * BQ, row0);
+            }
+          }
+        }
+#endif
       }
     }
     return;
