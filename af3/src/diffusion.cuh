@@ -4416,8 +4416,43 @@ inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int ou
   linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
 }
 #include "diffglu80.cuh"
+#ifndef LF_DIFF_SKIP
+#define LF_DIFF_SKIP 0
+#endif
+struct DtSkip {
+  bool enabled = false;
+  double cutoff = 0;
+  float* probe = nullptr;
+  unsigned mask = 0;
+};
+#if LF_DIFF_SKIP
+// Eager step only. One warp per token measures both gated updates. At this point the attention
+// update is already in act, and the FFN update is still pending. Max over all tokens and samples.
+__global__ void dtResidualK(const __nv_bfloat16* act, const half* att, const half* proj,
+                            const half* z, int ld, int n, int rows, float* peak) {
+  const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  float input = 0.f, update = 0.f;
+  for (int c = lane; c < 768; c += 32) {
+    const size_t i = (size_t)r * 768 + c, j = (size_t)(r % n) * ld + c;
+    const float a = __half2float(att[i]) * sigm(__half2float(z[j]));
+    const float f = __half2float(proj[i]) * sigm(__half2float(z[j + 768]));
+    const float x = __bfloat162float(act[i]) - a;
+    input += x * x;
+    update += a * a + f * f;
+  }
+  for (int d = 16; d; d >>= 1) {
+    input += __shfl_down_sync(~0u, input, d);
+    update += __shfl_down_sync(~0u, update, d);
+  }
+  if (!lane) {
+    float ratio = input > 0.f && isfinite(input) && isfinite(update) ? sqrtf(update / input) : __int_as_float(0x7f800000);
+    atomicMax(reinterpret_cast<unsigned*>(peak), __float_as_uint(ratio));
+  }
+}
+#endif
 template <class T>
-void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
+void diffusionTransformer(float* act, const float* cond, const float* mask, int n, DtSkip* skip = nullptr) {
   const std::string Tn = "diffusion.transformer";
   TransformerCache& tc = TCACHE;
   int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
@@ -4591,12 +4626,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
+  int prev = -1;
+#if LF_DIFF_SKIP
+  if (skip && skip->cutoff > 0 && useAct16 && !shardedQ && !tc.pn16 && tc.nblocks == 24 && MASK_ALL_ONES && !preG && !capturingNow()) {
+    skip->probe = scratch<float>("dt.residual", tc.nblocks);
+    CK(cudaMemsetAsync(skip->probe, 0, tc.nblocks * sizeof(float), STREAM));
+  }
+#endif
   for (int b = 0; b < tc.nblocks; ++b) {
+    if (LF_DIFF_SKIP && skip && skip->mask && (skip->mask & (1u << b))) continue;
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
-    // the previous block's transition residual, fused with this block's first adaptive LN
-    const T* zPrevAtt = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C : nullptr;
-    const T* zPrev = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C + C : nullptr;
+    // The pending transition projection and its gate both belong to the last executed block.
+    const T* zPrevAtt = prev >= 0 ? gRaw + (size_t)prev * 2 * C : nullptr;
+    const T* zPrev = zPrevAtt ? zPrevAtt + C : nullptr;
+    prev = b;
     if (tok) qkvg = (T*)qS[b % 2]->local;
     // (a block whose transition reads the block's INPUT - Chai-1, RoseTTAFold 3 - on a Hopper card: that second output written
     // e4m3 at x16 for upSwiglu90K, the fused FP8 widening + SwiGLU. AF3_NR8=0 for the f16 path)
@@ -5409,6 +5453,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
+#if LF_DIFF_SKIP
+    if constexpr (std::is_same_v<T, half>) {
+      if (skip && skip->probe)
+        dtResidualK<<<(krows + 7) / 8, 256, 0, STREAM>>>(actBf, att, proj, z, ldr, n, krows, skip->probe + b);
+    }
+#endif
   }
   // the last block's transition residual
   if (krows) {
@@ -5512,13 +5562,13 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
 #endif
 inline LF_TLS int DT_SPLIT = LF_DT_SPLIT;
 struct DtParts { int cut; DtLastRes r[2]; };             // samples before the cut; each part's deferred last residual
-inline DtParts tokenTransformer(float* act, const float* cond, const float* mask, int n, bool dec16, bool sideOk, bool may, size_t levels) {
+inline DtParts tokenTransformer(float* act, const float* cond, const float* mask, int n, bool dec16, bool sideOk, bool may, size_t levels, DtSkip& skip) {
   DtParts p{};
   const int all = NS;
   struct Back { int ns = NS; ~Back() { NS = ns; SCRATCH_NS = nullptr; DT_DEFER_LAST = false; } } back;       // (a throw's way out too: --serve goes on)
   auto part = [&](int k, int first, int count) {
     NS = count; DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
-    if (DIFF_HALF) diffusionTransformer<half>(act + (size_t)first * n * 768, cond, mask, n);
+    if (DIFF_HALF) diffusionTransformer<half>(act + (size_t)first * n * 768, cond, mask, n, &skip);
     else diffusionTransformer<float>(act, cond, mask, n);
     p.r[k] = DT_LAST_RES; DT_LAST_RES = {}; DT_DEFER_LAST = false; NS = all;
   };
@@ -5993,6 +6043,7 @@ struct DiffusionFold {
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
+  DtSkip skip;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -6683,7 +6734,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
   const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
-                                          f.preAsked);
+                                          f.preAsked, f.skip);
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);

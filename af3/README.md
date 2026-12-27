@@ -217,6 +217,24 @@ If a later `--profile` table looks surprising, repeat that input in a fresh proc
 that rebuilt conditional graphs, the table sometimes showed kernel names from earlier calls even when
 the total launch count was correct.
 
+### Experimental OpenBind-0 diffusion block skipping
+
+Build with `--define=LF_DIFF_SKIP=1` and run with `--approx=2` on a single Hopper GPU.
+The experiment requires the unrolled CUDA graph sampler, BF16 residuals, unmasked tokens and
+all pair biases in memory. Other paths stay dense. Set `LF_DIFF_SKIP_RMS=0` for a dense control
+in the same binary. The experimental build uses a cutoff of 0.05 unless overridden.
+
+The first denoising step runs every block. For each token in each sample, the probe estimates
+the block input by subtracting the gated attention update from the BF16 residual. It divides
+the combined L2 norm of the two gated updates by that input's L2 norm. A block qualifies only
+if every ratio is below the cutoff. The first and last blocks always run. The log gives the
+24 peak ratios, a bit mask (bit 0 is block 0) and the zero-based step interval.
+
+Only complete groups of four steps after the initial graph and above noise level 16 can use
+the mask. Every sample still runs the full step schedule with a dense final group. The probe
+cannot predict how a block's contribution will change at later steps. Check every sample's
+structure, confidence and ranking against dense runs before relying on the result.
+
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).

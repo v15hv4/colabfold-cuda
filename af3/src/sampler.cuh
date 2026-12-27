@@ -1076,8 +1076,22 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
     // Step 1 eagerly (allocates every denoiser buffer).
+#if LF_DIFF_SKIP
+    double cutoff = 0;
+    if (dfOpt->skip.enabled && !dfOpt->calls && unroll > 1 && tHats.front() > SIGMA_DATA) {
+      cutoff = 0.05;
+      if (const char* v = std::getenv("LF_DIFF_SKIP_RMS")) {
+        if (!lf::doubleFlag("LF_DIFF_SKIP_RMS", v, cutoff, 0)) return {};
+      }
+      dfOpt->skip.cutoff = cutoff;
+    }
+#endif
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
+#if LF_DIFF_SKIP
+    const auto peak = dfOpt->skip.probe ? download(dfOpt->skip.probe, 24) : std::vector<float>{};
+    dfOpt->skip = {};
+#endif
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
     }
@@ -1203,12 +1217,38 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       cudaGraphExec_t headExec = nullptr;
       if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+#if LF_DIFF_SKIP
+      // Capture a separate high-noise interval, aligned to whole unrolled bodies. Keep the normal
+      // head and tail, including the original conditioning GEMM shapes and every sampler step.
+      cudaGraphExec_t skipExec = nullptr;
+      if (!peak.empty()) {
+        const int start = 1 + headSteps;
+        int end = start;
+        while (end + unroll < steps && tHats[end + unroll - 1] > SIGMA_DATA) end += unroll;
+        unsigned mask = 0;
+        fprintf(stderr, "experimental LF_DIFF_SKIP cutoff=%g peak RMS", cutoff);
+        for (int b = 0; b < 24; ++b) {
+          fprintf(stderr, " %.5f", peak[b]);
+          if (b > 0 && b < 23 && peak[b] < cutoff) mask |= 1u << b;
+        }
+        fprintf(stderr, " mask=0x%06x steps=[%d,%d) (zero-based)\n", mask, start, end);
+        if (mask && end > start) {
+          dfOpt->skip.mask = mask;
+          skipExec = buildLoop(end, unroll);
+          dfOpt->skip.mask = 0;
+          CK(cudaGraphLaunch(skipExec, STREAM));
+        }
+      }
+#endif
       dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
       std::vector<float> positions = download(dX, all3);
       // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
       if (headExec) CK(cudaGraphExecDestroy(headExec));
+#if LF_DIFF_SKIP
+      if (skipExec) CK(cudaGraphExecDestroy(skipExec));
+#endif
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.

@@ -1226,6 +1226,9 @@ static int foldMain(int argc, char** argv) {
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
+#if LF_DIFF_SKIP
+    df.skip.enabled = family == "openbind0" && approxAllowed(2) && DIFF_HALF && mg::WORLD == 1;
+#endif
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
