@@ -537,6 +537,9 @@ static int foldMain(int argc, char** argv) {
   DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
   {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_SPARSE_GRID90
+    fl90::SPARSE_GRID90_MODEL = m == "openbind0" && approxAllowed(2) && fp8Asked90();
+#endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";

@@ -3382,6 +3382,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
+#if LF_SPARSE_GRID90 && defined(LF_AF3_MAIN_TU)
+        // Match the Pairformer prefix on each pass. MSA and confidence use other stacks.
+        int pairBlock = -1;
+        if (fl90::SPARSE_GRID90_MODEL && whole && fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 &&
+            fl90::pv8tWillConsume(n, heads, D) && sscanf(pre.c_str(), "trunk.pairformerBlocks.%d.", &pairBlock) == 1 &&
+            pairBlock >= LF_SPARSE_GRID90_SKIP_BLOCKS)
+          fl90::GATE_OUT.sparse = scratch<fl90::SparseGrid90>("grid.sp.90", 1);
+#endif
 #if LF_O16_BYTES
         const bool o16b = whole && !f8 && PAIR16 && fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.k8 && !fl90::GATE_OUT.q8 && C == 128 && Wd == 128 &&
                           gout90::canConsumeO16(n, tr, outBias != nullptr, gateBias != nullptr);

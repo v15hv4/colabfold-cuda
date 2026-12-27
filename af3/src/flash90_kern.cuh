@@ -49,12 +49,37 @@ template <int R, int NST, int D = 32> struct Lay {
 static_assert(Lay<4, 3>::BYTES <= 232448, "flash90 shared memory");
 static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide heads");
 
+#ifndef LF_SPARSE_GRID90
+#define LF_SPARSE_GRID90 0
+#endif
+#if LF_SPARSE_GRID90
+#ifndef LF_SPARSE_GRID90_KEEP_PCT
+#define LF_SPARSE_GRID90_KEEP_PCT 50
+#endif
+#ifndef LF_SPARSE_GRID90_SKIP_BLOCKS
+#define LF_SPARSE_GRID90_SKIP_BLOCKS 2
+#endif
+static_assert(LF_SPARSE_GRID90_KEEP_PCT > 0 && LF_SPARSE_GRID90_KEEP_PCT <= 100);
+static_assert(LF_SPARSE_GRID90_SKIP_BLOCKS >= 0);
+inline bool SPARSE_GRID90_MODEL = false;
+// One bit per 64-key block, up to the packed V path's 2048 tokens. Each group
+// shares a mask across all its rows, including both row groups in PAIR8.
+struct SparseGrid90 {
+  float mass[4][32][32];
+  unsigned mask[4][3][32];    // head, query tile count minus two, first query tile
+};
+void selectGrid90(SparseGrid90* s, const half* bias, int n, int stride, bool biasT, int keep, cudaStream_t stream);
+#endif
+
 // The gate taken OUT of the attention, for a chunk whose three kernels are all Hopper's: the caller arms `want`; gin90 then writes no
 // gate quarter (a quarter of qkvg's bytes, and of its own products) and says so (`in`, leaving what the gate is made of); flash90
 // then reads no gate tiles and leaves O ungated (`att`); and gout90 makes the gate itself - LN(pair) Wg from the pair tile it
 // already loads for the residual - and applies it to its gathered tile before the output product (`out`). A kernel that did not
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
+#if LF_SPARSE_GRID90
+  SparseGrid90* sparse = nullptr;
+#endif
   bool want = false, in = false, att = false, out = false;
   bool wantGatherE8 = false, gatherE8 = false;   // (--approx: flash90 writes E4M3 permuted gathered tile; gout90 consumes E4M3)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
@@ -91,6 +116,10 @@ struct Params {
   // (with pv8tPack: a pair's queries and gates alone, [2 W], the gates its second half)
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
+#if LF_SPARSE_GRID90
+  const SparseGrid90* sparse = nullptr;
+  int keep = 0;
+#endif
 };
 
 #define FL90_DEVI __device__ __forceinline__

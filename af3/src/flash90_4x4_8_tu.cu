@@ -2,6 +2,65 @@
 #include "flash90_4x4_common.cuh"
 
 namespace fl90 {
+#if LF_SPARSE_GRID90
+// The bias is already in log2 units. Estimate unnormalised attention mass
+// without QK, once per head and tile, independent of the outer grid row.
+static __global__ void grid90MassK(SparseGrid90* s, const half* bias, int n, int stride, bool biasT) {
+  const int tx = blockIdx.x, ty = blockIdx.y, h = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int x = tx * 64 + 2 * lane;
+  float mass = 0.f;
+#pragma unroll
+  for (int i = 0; i < 64; i += 8) {
+    const int y = ty * 64 + i + warp;
+    if (x < n && y < n) {
+      const float2 b = __half22float2(*reinterpret_cast<const half2*>(bias + (h * n + y) * stride + x));
+      mass += exp2f(fminf(40.f, fmaxf(-40.f, b.x)));
+      if (x + 1 < n) mass += exp2f(fminf(40.f, fmaxf(-40.f, b.y)));
+    }
+  }
+  __shared__ float partial[8];
+  for (int d = 16; d; d >>= 1) mass += __shfl_xor_sync(~0u, mass, d);
+  if (!lane) partial[warp] = mass;
+  __syncthreads();
+  if (!warp) {
+    mass = lane < 8 ? partial[lane] : 0.f;
+    for (int d = 4; d; d >>= 1) mass += __shfl_xor_sync(~0u, mass, d);
+    if (!lane) s->mass[h][biasT ? tx : ty][biasT ? ty : tx] = mass;
+  }
+}
+
+// Cover the regular and split-tail schedules. Give each query tile equal
+// weight, and break ties by key index so every mask has exactly keep bits.
+static __global__ void grid90MaskK(SparseGrid90* s, int tiles, int keep) {
+  const int q = blockIdx.x, count = 2 + blockIdx.y, h = blockIdx.z, k = threadIdx.x;
+  if (q + count > tiles) return;
+  float score = 0.f;
+  for (int i = q; i < q + count; ++i) {
+    const float m = k < tiles ? s->mass[h][i][k] : 0.f;
+    float total = m;
+    for (int d = 16; d; d >>= 1) total += __shfl_xor_sync(~0u, total, d);
+    score += m / total;
+  }
+  if ((k >= q && k < q + count) || k == tiles - 1) score = 8.f;
+  if (k >= tiles) score = -1.f;
+  int rank = 0;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const float other = __shfl_sync(~0u, score, j);
+    rank += (other > score || (other == score && j < k));
+  }
+  const unsigned mask = __ballot_sync(~0u, rank < keep);
+  if (!k) s->mask[h][count - 2][q] = mask;
+}
+
+void selectGrid90(SparseGrid90* s, const half* bias, int n, int stride, bool biasT, int keep, cudaStream_t stream) {
+  const int tiles = (n + BK - 1) / BK;
+  grid90MassK<<<dim3(tiles, tiles, 4), 256, 0, stream>>>(s, bias, n, stride, biasT);
+  grid90MaskK<<<dim3(tiles, 3, 4), 32, 0, stream>>>(s, tiles, keep);
+}
+#endif
+
 // The last fragment's codes of a row are kept in their registers until its product is done by folding their top bit into the
 // overflow mask. A code's sign is 0 in a real row; in a padding row (n % 4 != 0), whose packed keys nobody writes, it is whatever
 // memory held, so it goes to that row's own bit, which writeOut4x4 reads for a live row alone. (In row 0's it sent warm OpenDDE
@@ -39,6 +98,27 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   uint64_t* qEmpty = qFull + QSLOTS;
   const int tid = threadIdx.x, wg = (LF_FL8_4X4_OPT && V8T == 2) ? __shfl_sync(~0u, tid >> 7, 0) : (tid >> 7), lane = tid & 31;
   const int n = p.n, heads = p.heads, Wd = heads * D, tiles = (n + BK - 1) / BK, KVH = GATED ? heads : 4;
+  // Only the producers need physical key indices. The consumers run the
+  // compact stage count and use the original last tile for the padding mask.
+#if LF_SPARSE_GRID90
+  const int stages = V8T == 2 && !GATED && p.keep ? p.keep : tiles;
+#else
+  const int stages = tiles;
+#endif
+  auto keysFor = [&](int h, int q0, bool trip, bool pair) {
+#if LF_SPARSE_GRID90
+    if constexpr (V8T == 2 && !GATED) {
+      if (p.sparse) return p.sparse->mask[h][pair ? 0 : trip ? 1 : 2][q0 / BQ];
+    }
+#endif
+    return 0u;
+  };
+  auto nextKey = [](unsigned& mask, int index) {
+    if (!mask) return index;
+    const int t = __ffs(mask) - 1;
+    mask &= mask - 1;
+    return t;
+  };
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const int qtp = (qt1 + 3) / 4;
   const int nQuad = qt1 - 3 * qtp;
@@ -327,8 +407,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isTrip, isPair;
         for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
           const uint32_t bBytes = isPair ? (uint32_t)(2 * BIAS_B) : (isTrip ? (uint32_t)(3 * BIAS_B) : (uint32_t)(4 * BIAS_B));
+          unsigned keys = keysFor(h, q0, isTrip, isPair);
 #pragma unroll 1
-          for (int t = 0; t < tiles; ++t, ++u) {
+          for (int i = 0; i < stages; ++i, ++u) {
+            const int t = nextKey(keys, i);
             const int s = (int)(u % NST);
             if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -348,8 +430,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         constexpr uint32_t kv1Bytes = (uint32_t)K_BLK + V_TX;
         for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
           const uint32_t kvBytes = isPair ? (2u * kv1Bytes) : kv1Bytes;
+          unsigned keys = keysFor(h, q0, isTrip, isPair);
 #pragma unroll 1
-          for (int t = 0; t < tiles; ++t, ++u) {
+          for (int i = 0; i < stages; ++i, ++u) {
+            const int t = nextKey(keys, i);
             const int s = (int)(u % NST);
             if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -408,7 +492,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
         const uint32_t stgBytes = IS_P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 2 * (K_BLK + V_TX)) : (uint32_t)((isTrip ? 3 : 4) * BIAS_B + K_BLK + V_TX))
                                         : ((isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX);
-        auto issueKV = [&](int t) {
+        unsigned keys = keysFor(h, q0, isTrip, isPair);
+        auto issueKV = [&](int i) {
+          const int t = nextKey(keys, i);
           const int s = (int)(u % NST);
           if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); if constexpr (LF_FL8_4X4_OPT && V8T == 2) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -472,7 +558,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
         }
 #pragma unroll 1
-        for (int t = tStart; t < tiles; ++t) {
+        for (int t = tStart; t < stages; ++t) {
           issueKV(t);
         }
       }
@@ -581,7 +667,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } while (0)
         STEP3_8_BS1F(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u) {
+        for (int t = 1; t < stages - 2; ++t, ++u) {
           STEP3_8_BS1F(t, false, 64, false, true, 64, false);
         }
         STEP3_8_BS1F(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -640,7 +726,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } while (0)
         STEP3_8_BS(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u) {
+        for (int t = 1; t < stages - 2; ++t, ++u) {
           STEP3_8_BS(t, false, 64, false, true, 64, false);
         }
         STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -700,7 +786,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } while (0)
         STEP3_8D_BS(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-        for (int t = 1; t < tiles - 2; ++t, ++u) {
+        for (int t = 1; t < stages - 2; ++t, ++u) {
           STEP3_8D_BS(t, false, 64, false, true, 64, false);
         }
         STEP3_8D_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -745,7 +831,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       } while (0)
       STEP3_8(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
+      for (int t = 1; t < stages - 2; ++t, ++u) {
         STEP3_8(t, false, 64, false, true, 64, false);
       }
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -823,7 +909,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       } while (0)
       STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
+      for (int t = 1; t < stages - 2; ++t, ++u) {
         STEP4_8_QWG(t, false, 64, false, true, 64, false);
       }
       STEP4_8_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -912,7 +998,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       } while (0)
       STEP4_8D_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
+      for (int t = 1; t < stages - 2; ++t, ++u) {
         STEP4_8D_QWG(t, false, 64, false, true, 64, false);
       }
       STEP4_8D_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -967,7 +1053,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       } while (0)
       STEP4_8(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
+      for (int t = 1; t < stages - 2; ++t, ++u) {
         STEP4_8(t, false, 64, false, true, 64, false);
       }
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
@@ -1014,6 +1100,9 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
   const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132);
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
+#if LF_SPARSE_GRID90
+  if (p.sparse) st = {};  // Keep query groups and masks independent of SM count.
+#endif
   static const int fl8_1f = 1;
   static const int fl8Qwg = -1;
   static const int fl8QwgMinN = 700;

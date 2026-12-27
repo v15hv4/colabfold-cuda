@@ -1964,6 +1964,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     GATE_OUT.gatherE8 = true;
                   }
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
+#if LF_SPARSE_GRID90
+                  if (GATE_OUT.sparse && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f && qt1 >= 7 && qt1 <= 32) {
+                    p.sparse = GATE_OUT.sparse;
+                    // Reserve up to four diagonal tiles, the last tile and a nonlocal tile.
+                    p.keep = std::max(6, (qt1 * LF_SPARSE_GRID90_KEEP_PCT + 99) / 100);
+                    if (!at) {
+                      selectGrid90(GATE_OUT.sparse, bias, n, stride, p.biasT, p.keep, STREAM);
+                      CK(cudaGetLastError());
+                    }
+                  }
+#endif
                   launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
