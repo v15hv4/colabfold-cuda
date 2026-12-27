@@ -445,9 +445,11 @@ struct State {
     if (bytes + spareKept(total, 8) > avail || bytes > total * 3 / 5) {
       fprintf(stderr, "OB_REUSE insufficient room for %zu bytes\n", bytes); return;
     }
-    if (cudaMallocFromPoolAsync((void**)&data, bytes, heldPool(), STREAM) != cudaSuccess) {
+    const cudaError_t allocated = cudaMallocFromPoolAsync((void**)&data, bytes, heldPool(), STREAM);
+    if (allocated == cudaErrorMemoryAllocation) {
       cudaGetLastError(); data = nullptr; return;
     }
+    CK(allocated);
     ++MEM_GEN;
     samples = data + (groups + 1) * elems;
     drift = reinterpret_cast<float*>(data + words);
