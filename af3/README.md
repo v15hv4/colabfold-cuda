@@ -217,6 +217,32 @@ If a later `--profile` table looks surprising, repeat that input in a fresh proc
 that rebuilt conditional graphs, the table sometimes showed kernel names from earlier calls even when
 the total launch count was correct.
 
+### Experimental OpenBind-0 recycle reuse
+
+This approximation can change coordinates, confidence scores and rankings. It is off by
+default. Build with `bash build.sh af3 --define=LF_OB_REUSE=1` and use
+`--family=openbind0 --no-fp8 --approx=2 --recycles=10` on one SM 8.0 GPU.
+
+The first three passes run in full. At 1,024 sampled pair positions, the driver compares
+the changes made by each of eleven four-block Pairformer groups on the first and second
+recycles. A group qualifies if the root mean square of the change in its residual, relative
+to the second recycle's output norm at each position, is below 5%. At least nine groups
+must qualify. The log reports the count and a mask with a bit at each reused group's
+first block. A zero mask means all groups run normally.
+
+On at most four later passes, add each qualifying group's saved residual to its current
+input. Recompute every single-track update, using saved pair biases inside those groups
+and recomputing the bias at each group boundary. Each pass draws its own alignment rows.
+The first two and last two Pairformer blocks always run in full. The last four passes
+also run in full. The sampler and confidence head are unchanged.
+
+For N tokens the extra working storage is about `5184 * N * N` bytes plus 3 MiB, or
+roughly 5.2 GB at 1,000 tokens. This includes both group boundaries and interior biases.
+Storage is released after the trunk or when the stability check fails. The time and
+memory needed for calibration still count on a failed check. The normal path runs when
+room is short, outside 64–2,048 tokens, below seven recycles, with frames, stage timers
+or recycle tolerance, and on other architectures.
+
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
